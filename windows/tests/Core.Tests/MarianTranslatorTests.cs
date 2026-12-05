@@ -118,6 +118,84 @@ public class MarianTranslatorTests
         }
     }
 
+    /// <summary>
+    /// 少喂目标语言标记时，短句最容易崩成一串重复。
+    /// 实测（修复前）：Got it. → 「明白了收到收到收到收到收到收到」。
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("Great.")]
+    [InlineData("Got it.")]
+    [InlineData("Okay.")]
+    [InlineData("Thanks.")]
+    public async Task ShortInterjectionsDoNotRunAway(string source)
+    {
+        Skip.IfNot(HasModel, "没有下载翻译模型，跳过");
+
+        await using var translator = new MarianTranslator(ModelDirectory!);
+        await translator.PrepareAsync();
+
+        string result = await translator.TranslateAsync(source, []);
+
+        Assert.Null(RunawayRepetition(result));
+    }
+
+    /// <summary>
+    /// 长句的版本。实测（修复前）：「…它的时间时间去小睡一下…」。
+    /// 这一句就是用户录屏里的那一句。
+    /// </summary>
+    [SkippableFact]
+    public async Task LongSentenceDoesNotRunAway()
+    {
+        Skip.IfNot(HasModel, "没有下载翻译模型，跳过");
+
+        await using var translator = new MarianTranslator(ModelDirectory!);
+        await translator.PrepareAsync();
+
+        string result = await translator.TranslateAsync(
+            "full of content and It's time to take a small nap and then I'll do some work " +
+            "and then we will go to the spa to sauna.", []);
+
+        Assert.Null(RunawayRepetition(result));
+    }
+
+    /// <summary>
+    /// 连在一起重复 3 次及以上的片段，有就返回那个片段。
+    /// 只看 1~4 个字的单元：再长的重复在字幕里肉眼也不算「卡住」。
+    /// </summary>
+    private static string? RunawayRepetition(string text)
+    {
+        for (int length = 1; length <= 4; length++)
+        {
+            for (int start = 0; start + (length * 3) <= text.Length; start++)
+            {
+                string unit = text.Substring(start, length);
+                int repeats = 1;
+                int next = start + length;
+                while (next + length <= text.Length &&
+                       string.CompareOrdinal(text, next, unit, 0, length) == 0)
+                {
+                    repeats++;
+                    next += length;
+                }
+
+                if (repeats >= 3)
+                {
+                    return unit;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    [Theory]
+    [InlineData("明白了收到收到收到收到收到收到", "收到")]
+    [InlineData("我睡个小午午午", "午")]
+    [InlineData("正常的一句译文，没有重复。", null)]
+    [InlineData("时间时间", null)]           // 只重复两次，不算卡住
+    public void DetectsRunawayRepetition(string input, string? expected) =>
+        Assert.Equal(expected, RunawayRepetition(input));
+
     [Fact]
     public async Task MissingModelGivesAnActionableError()
     {

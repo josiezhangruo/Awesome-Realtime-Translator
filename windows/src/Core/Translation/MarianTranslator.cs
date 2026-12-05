@@ -18,6 +18,8 @@ namespace AwesomeRealtimeTranslator.Core.Translation;
 /// 不用 KV cache。复杂度是 O(n²)，但一句字幕通常不到 60 个 token，实测开销可接受；
 /// 换来的是没有跨步状态、不可能出现 cache 对不齐这类难查的 bug。
 /// 贪心而非 beam search 也是同理：字幕要的是稳定和快，不是最后 0.5 个 BLEU。
+/// 这一条后来被实测验证过：beam 4 慢 5 倍，而质量并不更好 —— 当时看起来像是
+/// 贪心退化的那些重复译文，真正的原因是少喂了目标语言标记，见 EncodeSource。
 /// </summary>
 public sealed class MarianTranslator : ITranslator
 {
@@ -26,6 +28,16 @@ public sealed class MarianTranslator : ITranslator
 
     /// <summary>原文最多喂多少 token，和 Segmenter 的 140 字上限相称。</summary>
     private const int MaxSourceTokens = 192;
+
+    /// <summary>
+    /// 目标语言标记，必须作为原文的第一个 token 喂进去。
+    ///
+    /// OPUS-MT 的 en→zh 是**多目标**模型：同一套权重能译成
+    /// cmn_Hans / cmn_Hant / yue / nan / wuu，词表里的 8 个 <c>&gt;&gt;xx&lt;&lt;</c>
+    /// 标记就是选择开关。不给标记时模型**不会**默认简体，而是在几种变体之间游移，
+    /// 表现出来就是译文重复和提前截断。详见 EncodeSource 上的实测记录。
+    /// </summary>
+    private const string TargetLanguageToken = ">>cmn_Hans<<";
 
     private readonly string _modelDirectory;
     private readonly SemaphoreSlim _lock = new(1, 1);
@@ -39,6 +51,7 @@ public sealed class MarianTranslator : ITranslator
     private int _decoderStartTokenId;
     private int _eosTokenId;
     private int _unknownTokenId;
+    private int _targetLanguageTokenId = -1;
 
     /// <param name="modelDirectory">放 vocab.json / source.spm / onnx 的目录</param>
     /// <param name="glossary">
@@ -155,6 +168,10 @@ public sealed class MarianTranslator : ITranslator
         _decoderStartTokenId = vocab.GetValueOrDefault("<pad>", 65000);
         _eosTokenId = vocab.GetValueOrDefault("</s>", 0);
         _unknownTokenId = vocab.GetValueOrDefault("<unk>", 1);
+
+        // 找不到就退回原来的行为（不加标记），而不是抛异常：
+        // 换一个只有单一目标语言的模型时，词表里本来就不会有这个标记。
+        _targetLanguageTokenId = vocab.GetValueOrDefault(TargetLanguageToken, -1);
 
         _sourceTokenizer = new UnigramTokenizer(
             SentencePieceModel.Load(Path.Combine(_modelDirectory, "source.spm")));
@@ -282,18 +299,43 @@ public sealed class MarianTranslator : ITranslator
         return CollapseCjkSpaces(TermProtector.Restore(DecodeTarget(output), restore));
     }
 
+    /// <summary>
+    /// 原文编码。第一个 token 是目标语言标记 <c>&gt;&gt;cmn_Hans&lt;&lt;</c>。
+    ///
+    /// <b>这一个 token 是译文重复的根因。</b>原来没有加它，模型不知道要译成哪种中文，
+    /// 于是在变体之间游移，输出成串的重复和半截句子。拿视频里那几句在真实模型上实测：
+    ///
+    /// <list type="bullet">
+    ///   <item>Great. → 「好极了不错」 变成 「不错」</item>
+    ///   <item>Got it. → 「明白了收到收到收到收到收到收到」 变成 「懂了」</item>
+    ///   <item>…It's time to take a small nap → 「它的时间时间去小睡一下」 变成 「是时候睡觉了」</item>
+    ///   <item>…first of all day was → 原来整个结尾被丢掉，现在译全</item>
+    /// </list>
+    ///
+    /// 18 句对照里 9 句改变、9 句逐字一致，没有一句变差；总耗时从 825ms 降到 661ms
+    /// —— 快是因为模型正常收尾了，而不再是生成一堆多余 token 直到撞上长度上限。
+    ///
+    /// 顺带测过 beam search（4 束）：它能消掉重复，但仍然译不对「Great.」（给出
+    /// 「伟大的。」），而且慢 5 倍。所以贪心保持不变，问题从来不在解码策略。
+    /// </summary>
     private long[] EncodeSource(string text)
     {
         IReadOnlyList<string> pieces = _sourceTokenizer!.Encode(text);
         int count = Math.Min(pieces.Count, MaxSourceTokens);
-        var ids = new long[count + 1];
+        int offset = _targetLanguageTokenId >= 0 ? 1 : 0;
+        var ids = new long[count + 1 + offset];
+
+        if (offset == 1)
+        {
+            ids[0] = _targetLanguageTokenId;
+        }
 
         for (int i = 0; i < count; i++)
         {
-            ids[i] = _pieceToId!.TryGetValue(pieces[i], out int id) ? id : _unknownTokenId;
+            ids[i + offset] = _pieceToId!.TryGetValue(pieces[i], out int id) ? id : _unknownTokenId;
         }
 
-        ids[count] = _eosTokenId;
+        ids[count + offset] = _eosTokenId;
         return ids;
     }
 

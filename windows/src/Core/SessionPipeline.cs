@@ -135,8 +135,13 @@ public sealed class SessionPipeline : IAsyncDisposable
         transcriber.Event += OnTranscriptEvent;
         try
         {
+            // SyncProgress 而不是 Progress：后者异步派发，于是「正在加载模型…」
+            // 这条进度有可能排在 Fail() 之后才送达，把真正的错误覆盖回加载提示——
+            // 恰好就是 FailureAfterAProgressReportStillShowsTheError 当初要防的那个症状，
+            // 只是换了一条路径复发。而加载失败最常发生在机器正忙的时候，
+            // 也就是这个竞争最容易成立的时候。
             await transcriber.PrepareAsync(
-                new Progress<string>(m => _toUiThread(() => _store.StatusMessage = m)),
+                new SyncProgress<string>(m => _toUiThread(() => _store.StatusMessage = m)),
                 token).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -154,8 +159,9 @@ public sealed class SessionPipeline : IAsyncDisposable
         ITranslator translator = _translatorFactory();
         try
         {
+            // 同上，见识别器那一处的注释。
             await translator.PrepareAsync(
-                new Progress<string>(m => _toUiThread(() => _store.StatusMessage = m)),
+                new SyncProgress<string>(m => _toUiThread(() => _store.StatusMessage = m)),
                 token).ConfigureAwait(false);
             _translator = translator;
             _usesRealTranslator = true;
